@@ -39,7 +39,11 @@ PROVIDER_CONFIG = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "api_key_env": "GEMINI_API_KEY",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash",  # updated 2026-07-24 after gemini-2.5-flash was
+                                       # deprecated for new API keys — Gemini model names
+                                       # churn fast, if this 404s again check
+                                       # ai.google.dev/gemini-api/docs/models for the
+                                       # current free-tier model ID and update this line
     },
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
