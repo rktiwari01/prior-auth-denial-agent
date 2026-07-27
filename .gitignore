@@ -1,0 +1,6 @@
+.env
+__pycache__/
+*.pyc
+data/day*_*.json
+synthea_output/
+synthea-with-dependencies.jar

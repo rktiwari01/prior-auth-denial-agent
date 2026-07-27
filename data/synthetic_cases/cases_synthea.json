@@ -1,0 +1,38 @@
+[
+  {
+    "case_id": "SYN-MRI-001",
+    "category": "lumbar_mri",
+    "should_win_appeal": true,
+    "rationale": "Templated from real Synthea patient data: 9 PT sessions over 6 weeks. Meets the 6-week/no-improvement conservative treatment criterion.",
+    "data_source": "synthea_templated",
+    "clinical_note": "Patient: Mason910 Haag279 (SYNTHEA-001), 68M. Chronic low back pain, onset 2014-01-31. Completed a documented course of physical therapy (9 sessions over approximately 6 weeks, 2020-05-17 to 2020-07-04). No red-flag findings on record (no documented neurological deficit, no bowel/bladder dysfunction, no suspected fracture or malignancy). Patient continues to report pain despite completed conservative treatment course; referring provider is evaluating next steps including possible interventional or surgical consultation.",
+    "denial_letter": "RE: Claim #SYNTHEA-001-MRI. Your request for Lumbar Spine MRI (CPT 72148) has been denied. Reason: Insufficient documentation of conservative treatment prior to advanced imaging. Please submit additional documentation or appeal within 30 days."
+  },
+  {
+    "case_id": "SYN-MRI-002",
+    "category": "lumbar_mri",
+    "should_win_appeal": true,
+    "rationale": "Templated from real Synthea patient data: 7 PT sessions over 7 weeks. Meets the 6-week/no-improvement conservative treatment criterion.",
+    "data_source": "synthea_templated",
+    "clinical_note": "Patient: Demarcus108 Christiansen251 (SYNTHEA-002), 45M. Chronic low back pain, onset 2014-02-01. Completed a documented course of physical therapy (7 sessions over approximately 7 weeks, 2019-04-28 to 2019-06-19). No red-flag findings on record (no documented neurological deficit, no bowel/bladder dysfunction, no suspected fracture or malignancy). Patient continues to report pain despite completed conservative treatment course; referring provider is evaluating next steps including possible interventional or surgical consultation.",
+    "denial_letter": "RE: Claim #SYNTHEA-002-MRI. Your request for Lumbar Spine MRI (CPT 72148) has been denied. Reason: Insufficient documentation of conservative treatment prior to advanced imaging. Please submit additional documentation or appeal within 30 days."
+  },
+  {
+    "case_id": "SYN-MRI-003",
+    "category": "lumbar_mri",
+    "should_win_appeal": true,
+    "rationale": "Templated from real Synthea patient data: 7 PT sessions over 171 weeks. Meets the 6-week/no-improvement conservative treatment criterion.",
+    "data_source": "synthea_templated",
+    "clinical_note": "Patient: Jeremiah751 Kozey370 (SYNTHEA-003), 78M. Chronic low back pain, onset 2014-02-01. Completed a documented course of physical therapy (7 sessions over approximately 171 weeks, 2022-11-10 to 2026-02-25). No red-flag findings on record (no documented neurological deficit, no bowel/bladder dysfunction, no suspected fracture or malignancy). Patient continues to report pain despite completed conservative treatment course; referring provider is evaluating next steps including possible interventional or surgical consultation.",
+    "denial_letter": "RE: Claim #SYNTHEA-003-MRI. Your request for Lumbar Spine MRI (CPT 72148) has been denied. Reason: Insufficient documentation of conservative treatment prior to advanced imaging. Please submit additional documentation or appeal within 30 days."
+  },
+  {
+    "case_id": "SYN-PWC-001",
+    "category": "power_wheelchair",
+    "should_win_appeal": false,
+    "rationale": "Templated from real Synthea patient data: underlying diagnosis and existing manual wheelchair are real and documented, but the note as templated lacks the required independent specialty evaluation and formal in-home MRADL assessment \u2014 a realistic 'needs more documentation before appeal' case rather than a clean win.",
+    "data_source": "synthea_templated",
+    "clinical_note": "Patient: Rickey821 Dach178 (SYNTHEA-001), 18M. Diagnosis: Chronic paralysis due to lesion of spinal cord, documented since 2010-08-04. Currently uses a manual wheelchair (in use since 2010-08-04). Chart does not yet document a specialty PT/OT seating evaluation or upper-extremity strength testing to support a request for power mobility; family reports increasing fatigue with self-propulsion over activities of daily living at home but this is not yet captured in a formal in-home MRADL assessment.",
+    "denial_letter": "RE: Claim #SYNTHEA-001-PWC. Your request for Power Wheelchair (K0823) has been denied. Reason: Medical necessity not established; specialty evaluation documentation insufficient. Please submit additional documentation or appeal within 30 days."
+  }
+]
