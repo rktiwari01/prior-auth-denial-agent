@@ -56,11 +56,17 @@ PROVIDER_CONFIG = {
         "api_key_env": "GEMINI_API_KEY",
         "models": {
             # rpm_limit=5 is CONFIRMED from a real 429 error's own message for
-            # gemini-3.5-flash on this project. Flash-Lite's free-tier RPM is
-            # NOT independently confirmed the same way — treat 10 as an
-            # estimate based on Flash-Lite historically having a higher free
-            # allotment than Flash, and correct it if a real error says otherwise.
-            "light": {"name": "gemini-3.1-flash-lite", "rpm_limit": 10},
+            # gemini-3.5-flash on this project. Flash-Lite's number below is
+            # NOT confirmed the same way — published estimates range from 15
+            # to 30 RPM depending on source/date, which is itself the real
+            # lesson: these numbers drift too fast to trust as ground truth.
+            # 15 used here as the more conservative, more consistently-cited
+            # figure. THE AUTHORITATIVE SOURCE IS YOUR OWN ACCOUNT: check
+            # aistudio.google.com's live rate-limit view for this project, or
+            # just read the real number straight off a 429 error message the
+            # way the "strong" tier's 5 was confirmed — update this the
+            # moment either of those tells you something different.
+            "light": {"name": "gemini-3.1-flash-lite", "rpm_limit": 15},
             "strong": {"name": "gemini-3.5-flash", "rpm_limit": 5},
         },
     },
@@ -108,12 +114,30 @@ ANTHROPIC_MODELS = {
 }
 
 JSON_FORMAT_INSTRUCTION = (
-    "\n\nRespond ONLY with valid JSON, no markdown fences, no commentary. "
-    "This is critical: any line breaks WITHIN a string value must be escaped as \\n "
-    "(the two characters backslash-n), never a literal newline — a raw line break "
-    "inside a JSON string makes the whole response unparseable. Double-check every "
-    "string value is on a single logical line before responding."
+    "\n\nRespond ONLY with valid JSON, no markdown fences, no commentary, no reasoning or "
+    "preamble before or after the JSON object. This is critical: any line breaks WITHIN a "
+    "string value must be escaped as \\n (the two characters backslash-n), never a literal "
+    "newline — a raw line break inside a JSON string makes the whole response unparseable. "
+    "Your entire response must be nothing but the JSON object itself, starting with { and "
+    "ending with }."
 )
+
+
+class DailyQuotaExhaustedError(Exception):
+    """Raised when a 429 is specifically a PER-DAY quota (not per-minute).
+    Unlike a per-minute rate limit, waiting and retrying does NOT help —
+    the quota doesn't refill until the provider's reset (usually ~24h),
+    so batch scripts should catch this and stop entirely rather than
+    continuing to burn through remaining cases against a quota that's
+    already dead for the rest of the day."""
+    pass
+
+
+class ResponseTruncatedError(Exception):
+    """Raised when a provider's response was cut off by max_tokens before
+    completing — distinct from a malformed-but-complete JSON response,
+    since no repair logic can recover content that was never generated."""
+    pass
 
 
 def provider_status() -> tuple[str, str | None, bool]:
@@ -138,12 +162,13 @@ def _parse_json_with_repair(text: str) -> dict:
     """Parse a JSON response with fallback repairs for common LLM JSON
     formatting quirks, instead of failing hard on the first hiccup.
 
-    The single most common failure observed in practice: a model asked to
-    return a multi-paragraph letter as one JSON string field (e.g.
-    full_letter_text) responds with a literal line break inside that
-    string instead of an escaped \\n. Strict json.loads calls this
-    'Unterminated string' or 'Invalid control character' and gives up —
-    but the content is almost always still recoverable.
+    Observed failure modes this handles, each genuinely different:
+    1. Literal newlines inside string values (model doesn't escape \\n).
+    2. Trailing commas before a closing } or ].
+    3. Chatty preamble/reasoning text before or after the actual JSON
+       object (e.g. "wait, let me think about this... {actual json}") —
+       observed from gemini-3.5-flash specifically during a real Day 6
+       batch run, not hypothetical.
     """
     text = text.strip()
     if text.startswith("```"):
@@ -163,11 +188,41 @@ def _parse_json_with_repair(text: str) -> dict:
     repaired = re.sub(r",(\s*[}\]])", r"\1", text)
     try:
         return json.loads(repaired, strict=False)
-    except json.JSONDecodeError as e:
-        raise ValueError(
-            f"Could not parse JSON response even after repair attempts. "
-            f"Original error: {e}. Raw response (first 500 chars): {text[:500]!r}"
-        )
+    except json.JSONDecodeError:
+        pass
+
+    # Repair 3: extract the outermost {...} substring, discarding any
+    # reasoning/commentary the model wrote before or after it. Finds the
+    # first '{' and its MATCHING closing '}' (brace-depth counting, not
+    # just "first { to last }", so nested objects inside the JSON don't
+    # confuse the boundary).
+    start = text.find("{")
+    if start != -1:
+        depth = 0
+        end = None
+        for i, ch in enumerate(text[start:], start=start):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end is not None:
+            candidate = text[start:end]
+            try:
+                return json.loads(candidate, strict=False)
+            except json.JSONDecodeError:
+                candidate_repaired = re.sub(r",(\s*[}\]])", r"\1", candidate)
+                try:
+                    return json.loads(candidate_repaired, strict=False)
+                except json.JSONDecodeError:
+                    pass
+
+    raise ValueError(
+        f"Could not parse JSON response even after repair attempts. "
+        f"Raw response (first 500 chars): {text[:500]!r}"
+    )
 
 
 def _extract_retry_delay_seconds(error_text: str, default: float = 15.0) -> float:
@@ -263,6 +318,12 @@ def complete_json(system: str, user: str, tier: str = "light", max_tokens: int =
                 system=system + JSON_FORMAT_INSTRUCTION,
                 messages=[{"role": "user", "content": user}],
             )
+            if response.stop_reason == "max_tokens":
+                raise ResponseTruncatedError(
+                    f"Response truncated at max_tokens={max_tokens} before completing. "
+                    f"Increase max_tokens for this call — the content was cut off, not malformed; "
+                    f"no amount of JSON repair can recover text that was never generated."
+                )
             return response.content[0].text
 
         if provider in PROVIDER_CONFIG:
@@ -283,14 +344,32 @@ def complete_json(system: str, user: str, tier: str = "light", max_tokens: int =
                     {"role": "user", "content": user},
                 ],
             )
-            return response.choices[0].message.content
+            choice = response.choices[0]
+            if choice.finish_reason == "length":
+                raise ResponseTruncatedError(
+                    f"Response truncated at max_tokens={max_tokens} before completing. "
+                    f"Increase max_tokens for this call — the content was cut off, not malformed; "
+                    f"no amount of JSON repair can recover text that was never generated."
+                )
+            return choice.message.content
 
         raise ValueError(f"Unknown LLM_PROVIDER '{provider}'. Known: anthropic, {', '.join(PROVIDER_CONFIG)}")
 
     try:
         raw_text = _call()
+    except ResponseTruncatedError:
+        raise  # not retryable by waiting — needs a caller-side max_tokens increase, surface immediately
     except Exception as e:
         error_text = str(e)
+        # A per-DAY quota (e.g. "GenerateRequestsPerDayPerProjectPerModel") will NOT be
+        # fixed by waiting the suggested retryDelay — that delay is for per-minute limits.
+        # Retrying here would just waste time on a call that's guaranteed to fail again.
+        if "PerDay" in error_text or "RequestsPerDay" in error_text or "daily" in error_text.lower():
+            raise DailyQuotaExhaustedError(
+                f"Daily quota exhausted for {provider}/{model}. This will not resolve by "
+                f"waiting/retrying within this session — it resets on the provider's own "
+                f"schedule (usually ~24h). Original error: {error_text}"
+            ) from e
         if "429" in error_text or "RESOURCE_EXHAUSTED" in error_text or "rate_limit" in error_text.lower():
             wait = _extract_retry_delay_seconds(error_text)
             time.sleep(wait)

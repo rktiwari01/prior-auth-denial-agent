@@ -3,6 +3,13 @@ Day 5 batch test: chain extraction -> policy matching -> drafting ->
 EVALUATION across all cases (both data sources). This is the first batch
 run where every case gets an actual verdict, not just a draft.
 
+SUPERSEDED BY run_day6_batch.py as of Day 6, which runs the same chain
+through the real LangGraph graph — including the conditional retry loop
+this file never had (a failed evaluation here is just reported, not
+acted on). Kept for reference/comparison rather than deleted, since it's
+useful to be able to see "evaluated but not retried" vs "evaluated and
+retried" results side by side.
+
 Usage:
     python3 src/run_day5_batch.py
 """

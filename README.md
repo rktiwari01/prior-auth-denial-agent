@@ -189,6 +189,25 @@ run this at real volume? Answering that clearly is worth more here than
 half-building infrastructure the project doesn't need. Four separate
 constraints, each with a different fix:
 
+**Addendum from Day 6 — a second, separate limit surfaced in production
+testing.** The per-minute limit above turned out not to be the only
+ceiling: a real Day 6 batch run hit a **per-DAY** quota (20 requests/day
+for `gemini-3.5-flash`, confirmed from the error's own `quotaId:
+GenerateRequestsPerDayPerProjectPerModel`) that the rate limiter had no
+awareness of. Worse, the bug wasn't just "no handling" — every graph
+node caught this exception the same as any other per-case failure,
+which meant the batch runner kept calling the API for 21 more cases
+against an already-dead quota instead of stopping. Fixed by giving this
+its own exception type (`DailyQuotaExhaustedError`) that explicitly
+propagates past every node's generic error handling and is caught at
+the batch-runner level to stop the whole run — see
+`tests/test_graph_retry_loop.py::test_daily_quota_error_propagates_through_graph_instead_of_being_swallowed`
+for the test that proves this specific failure can't happen again. The
+general lesson: a per-minute rate limiter is necessary but not
+sufficient — daily/monthly quotas are a structurally different
+constraint (no amount of waiting within a session fixes them) and need
+their own detection and their own response (stop, don't retry).
+
 **1. Provider tier.** 5 RPM is a free-tier ceiling, not a technical one —
 paid tiers on every provider go from single digits to hundreds/thousands
 of RPM. The provider abstraction already built (`LLM_PROVIDER=anthropic`

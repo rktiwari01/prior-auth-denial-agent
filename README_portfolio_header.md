@@ -43,6 +43,10 @@ Evaluator agent            (hard-fail rubric check — deterministic
 Human review → submitted appeal
 ```
 
+*(As of Day 6, this is the actual `graph.py` wiring, not just a plan — the
+retry loop is a real LangGraph conditional edge, proven to terminate via
+a mocked always-failing test in `tests/test_graph_retry_loop.py`.)*
+
 Every fact the appeal-drafting agent cites must trace back to a verbatim
 span in the extraction agent's output — the evaluator's grounding check
 verifies this programmatically, not just by "asking the model if it's
@@ -57,7 +61,7 @@ sure."
 | 3 | Policy matching agent, second data source (Synthea), free-tier LLM provider layer | ✅ |
 | 4 | Appeal drafting agent + first LangGraph state machine | ✅ |
 | 5 | Evaluator agent (the core differentiator) | ✅ |
-| 6 | Conditional routing + retry loop | ⬜ |
+| 6 | Conditional routing + retry loop | ✅ |
 | 7 | Batch testing across all cases | ⬜ |
 | 8 | Streamlit demo UI | ⬜ |
 | 9 | Real MIMIC-IV data (pending PhysioNet credentialing) | ⬜ |

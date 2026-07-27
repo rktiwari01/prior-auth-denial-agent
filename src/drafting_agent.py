@@ -53,25 +53,44 @@ Respond ONLY with valid JSON matching this schema:
 }"""
 
 
-def build_drafting_prompt(evidence: ExtractedEvidence, match: PolicyMatchResult) -> str:
+def build_drafting_prompt(evidence: ExtractedEvidence, match: PolicyMatchResult, revision_feedback: str | None = None) -> str:
     fields_text = "\n".join(f"- {f.field_name}: {f.value} (source: \"{f.verbatim_span}\")" for f in evidence.fields)
     criteria_text = "\n".join(
         f"- [{c.status.upper()}] {c.criterion_summary} — {c.supporting_evidence}"
         for c in match.criteria_assessed
     )
+    revision_section = ""
+    if revision_feedback:
+        revision_section = f"""
+
+IMPORTANT — THIS IS A REVISION. Your previous draft for this case FAILED evaluation for the following
+reason(s): {revision_feedback}
+Fix these specific issues in this new draft. Do not repeat the same mistake — in particular, if the
+failure mentions an ungrounded/fabricated citation, only cite facts that appear verbatim in the extracted
+evidence below; if it mentions a missing or silently-dropped criterion, make sure every criterion (met AND
+unmet) is explicitly addressed this time."""
     return f"""EXTRACTED CLINICAL EVIDENCE:
 {fields_text}
 
 POLICY CRITERIA ASSESSMENT (overall recommendation: {match.overall_recommendation}):
 {criteria_text}
+{revision_section}
 
 Draft the appeal letter per your instructions, case reference: {evidence.case_id}"""
 
 
-def draft_appeal(evidence: ExtractedEvidence, match: PolicyMatchResult) -> AppealDraft:
-    """Run Agent 3 given Agent 1 and Agent 2's outputs for a single case."""
-    prompt = build_drafting_prompt(evidence, match)
-    parsed = complete_json(DRAFTING_SYSTEM_PROMPT, prompt, tier="strong", max_tokens=1536)  # argument quality matters — strong tier
+def draft_appeal(evidence: ExtractedEvidence, match: PolicyMatchResult, revision_feedback: str | None = None) -> AppealDraft:
+    """Run Agent 3 given Agent 1 and Agent 2's outputs for a single case.
+
+    `revision_feedback`, when provided (by graph.py on a retry after a
+    failed evaluation), is the prior EvaluationResult.failure_summary —
+    injected into the prompt so the retry actually targets the specific
+    thing that failed, rather than blindly regenerating and hoping."""
+    prompt = build_drafting_prompt(evidence, match, revision_feedback)
+    parsed = complete_json(DRAFTING_SYSTEM_PROMPT, prompt, tier="strong", max_tokens=3072)  # argument quality matters — strong tier
+    # max_tokens bumped from 1536 -> 3072 after a real Day 6 batch run showed
+    # genuine truncation (response cut off mid-word) on more detailed cases —
+    # 1536 wasn't enough headroom for a full letter + criteria list + citations.
 
     return AppealDraft(
         case_id=evidence.case_id,

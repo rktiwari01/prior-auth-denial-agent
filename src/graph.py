@@ -1,33 +1,36 @@
 """
-The actual agent graph — first real LangGraph wiring in this project.
+The agent graph — now closes the loop.
 
-Everything before this file (extraction_agent.py, policy_matching_agent.py,
-drafting_agent.py) was three independently-callable functions. This file
-is what turns them into an actual agent *pipeline*: typed state passed
-node to node, built once via StateGraph, compiled, and invoked as a
-single unit. Day 6 will extend this same graph with the evaluator agent
-and the conditional pass/fail retry loop — this file is the foundation
-that gets built on, not a throwaway.
+Day 4 built the linear extract->match->draft pipeline. Day 5 built the
+evaluator as a standalone-testable agent, chained manually in
+run_day5_batch.py rather than wired into the graph. This file is where
+those two things actually meet: the evaluator becomes a real graph node,
+and a failed evaluation routes back to the drafting node for revision —
+with the prior failure's specific reason injected into the retry prompt
+— instead of just being reported and ignored.
 
-Design notes:
-  - State is a TypedDict of plain dicts/primitives (not the Pydantic
-    models directly), because LangGraph state needs to be a serializable
-    mapping it can merge between node updates. Each node reconstructs the
-    Pydantic model it needs from the dict, does its work, and returns the
-    result serialized back to a dict via `.model_dump()`. A little
-    re-serialization overhead per node, but it keeps LangGraph's state
-    handling and this project's existing Pydantic schemas both doing the
-    job they're actually good at, rather than fighting each other.
-  - The PolicyRetriever is expensive to build (fits TF-IDF over all
-    policy chunks) and has no reason to be rebuilt per case, so it's
-    built once and closed over by `build_graph()`, not stored in graph
-    state.
-  - Each node also runs its own deterministic checks (verify_grounding,
-    check_no_fabricated_criteria, check_required_sections /
-    check_draft_grounding) and records failures into state — not to
-    block the pipeline yet (that's Day 6's job with the real evaluator
-    agent and retry routing), just so Day 4/5 testing surfaces problems
-    immediately instead of silently.
+This is the piece that makes the project's central claim true: not "an
+agent drafts letters," but "an agent's output is checked, and a bad
+output gets a chance to be fixed before a human ever sees it."
+
+Retry design:
+  - MAX_RETRIES = 2, meaning up to 3 total drafting attempts per case
+    (1 initial + 2 retries) before giving up and routing to human review
+    regardless of outcome. This cap is what guarantees the graph
+    terminates — see tests/test_graph_retry_loop.py, which proves this
+    with a mocked evaluator that always fails, confirming the graph
+    still stops after exactly 3 draft attempts rather than looping
+    forever.
+  - The retry_count increment happens inside draft_node itself (when it
+    detects it's processing revision_feedback from a prior failed
+    evaluation), not in the routing function — LangGraph's conditional
+    edge functions return only the next node's name, they can't also
+    update state, so the counting has to live in a node.
+  - human_review is a real terminal node (not just END) so a case's
+    final_status distinguishes "passed evaluation cleanly" from "sent to
+    a human after exhausting retries" — a case that needed 2 retries and
+    a case that passed immediately are NOT the same outcome, and Day 7's
+    batch analysis needs that distinction to be visible, not collapsed.
 """
 import sys
 from pathlib import Path
@@ -37,10 +40,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 from langgraph.graph import StateGraph, END
 
 from retrieval import PolicyRetriever
-from schemas import ExtractedEvidence, PolicyMatchResult, AppealDraft
+from schemas import ExtractedEvidence, PolicyMatchResult, AppealDraft, EvaluationResult
 from extraction_agent import extract_evidence, verify_grounding
 from policy_matching_agent import match_policy, check_no_fabricated_criteria
 from drafting_agent import draft_appeal, check_required_sections, check_draft_grounding
+from evaluator_agent import evaluate
+from llm_provider import DailyQuotaExhaustedError
+
+MAX_RETRIES = 2
 
 
 class GraphState(TypedDict):
@@ -48,17 +55,22 @@ class GraphState(TypedDict):
     evidence: Optional[dict]
     policy_match: Optional[dict]
     draft: Optional[dict]
-    early_check_failures: list[str]   # accumulated deterministic-check findings, informational for now
+    evaluation: Optional[dict]
+    retry_count: int
+    early_check_failures: list[str]
     error: Optional[str]
+    final_status: Optional[str]  # "passed_evaluation" | "sent_to_human_after_retries" | "error"
 
 
 def build_graph(retriever: PolicyRetriever):
-    """Builds and compiles the 3-node agent graph. Returns the compiled,
-    invokable graph app."""
+    """Builds and compiles the full agent graph, including the evaluator
+    and the conditional retry loop. Returns the compiled, invokable app."""
 
     def extraction_node(state: GraphState) -> dict:
         try:
             evidence = extract_evidence(state["case"], retriever)
+        except DailyQuotaExhaustedError:
+            raise  # a global stop condition, not a per-case error — must propagate to the batch runner
         except Exception as e:
             return {"error": f"extraction_node failed: {e}"}
         failures = verify_grounding(evidence, state["case"]["clinical_note"])
@@ -71,6 +83,8 @@ def build_graph(retriever: PolicyRetriever):
         try:
             evidence = ExtractedEvidence(**state["evidence"])
             match = match_policy(evidence)
+        except DailyQuotaExhaustedError:
+            raise  # a global stop condition, not a per-case error — must propagate to the batch runner
         except Exception as e:
             return {"error": f"matching_node failed: {e}"}
         policy_text = " ".join(c["text"] for c in state["evidence"]["retrieved_policy_clauses"])
@@ -78,15 +92,28 @@ def build_graph(retriever: PolicyRetriever):
         notes = [f"suspicious/unfamiliar criteria: {suspicious}"] if suspicious else []
         return {"policy_match": match.model_dump(), "early_check_failures": state.get("early_check_failures", []) + notes}
 
-    def drafting_node(state: GraphState) -> dict:
+    def draft_node(state: GraphState) -> dict:
         if state.get("error"):
             return {}
+
+        # If there's a prior FAILED evaluation in state, this is a retry —
+        # extract its failure_summary as feedback and count this attempt.
+        is_retry = False
+        revision_feedback = None
+        prior_eval = state.get("evaluation")
+        if prior_eval and not prior_eval.get("overall_passed"):
+            is_retry = True
+            revision_feedback = prior_eval.get("failure_summary")
+
         try:
             evidence = ExtractedEvidence(**state["evidence"])
             match = PolicyMatchResult(**state["policy_match"])
-            draft = draft_appeal(evidence, match)
+            draft = draft_appeal(evidence, match, revision_feedback=revision_feedback)
+        except DailyQuotaExhaustedError:
+            raise  # a global stop condition, not a per-case error — must propagate to the batch runner
         except Exception as e:
             return {"error": f"drafting_node failed: {e}"}
+
         missing = check_required_sections(draft)
         ungrounded = check_draft_grounding(draft, evidence)
         notes = []
@@ -94,16 +121,62 @@ def build_graph(retriever: PolicyRetriever):
             notes.append(f"missing sections: {missing}")
         if ungrounded:
             notes.append(f"ungrounded citations: {ungrounded}")
-        return {"draft": draft.model_dump(), "early_check_failures": state.get("early_check_failures", []) + notes}
+
+        update = {"draft": draft.model_dump(), "early_check_failures": state.get("early_check_failures", []) + notes}
+        if is_retry:
+            update["retry_count"] = state.get("retry_count", 0) + 1
+        return update
+
+    def evaluate_node(state: GraphState) -> dict:
+        if state.get("error"):
+            return {}
+        try:
+            evidence = ExtractedEvidence(**state["evidence"])
+            match = PolicyMatchResult(**state["policy_match"])
+            draft = AppealDraft(**state["draft"])
+            evaluation = evaluate(draft, evidence, match)
+        except DailyQuotaExhaustedError:
+            raise  # a global stop condition, not a per-case error — must propagate to the batch runner
+        except Exception as e:
+            return {"error": f"evaluate_node failed: {e}"}
+        return {"evaluation": evaluation.model_dump()}
+
+    def human_review_node(state: GraphState) -> dict:
+        if state.get("error"):
+            return {"final_status": "error"}
+        evaluation = state.get("evaluation") or {}
+        if evaluation.get("overall_passed"):
+            return {"final_status": "passed_evaluation"}
+        return {"final_status": f"sent_to_human_after_{state.get('retry_count', 0)}_retries"}
+
+    def route_after_evaluation(state: GraphState) -> str:
+        """Conditional edge: pass -> human_review. Fail + retries remain ->
+        back to draft. Fail + retries exhausted -> human_review anyway,
+        flagged, rather than looping forever."""
+        if state.get("error"):
+            return "human_review"
+        evaluation = state.get("evaluation") or {}
+        if evaluation.get("overall_passed"):
+            return "human_review"
+        if state.get("retry_count", 0) < MAX_RETRIES:
+            return "draft"
+        return "human_review"
 
     graph = StateGraph(GraphState)
     graph.add_node("extract", extraction_node)
     graph.add_node("match", matching_node)
-    graph.add_node("draft", drafting_node)
+    graph.add_node("draft", draft_node)
+    graph.add_node("evaluate", evaluate_node)
+    graph.add_node("human_review", human_review_node)
+
     graph.set_entry_point("extract")
     graph.add_edge("extract", "match")
     graph.add_edge("match", "draft")
-    graph.add_edge("draft", END)
+    graph.add_edge("draft", "evaluate")
+    graph.add_conditional_edges(
+        "evaluate", route_after_evaluation, {"draft": "draft", "human_review": "human_review"}
+    )
+    graph.add_edge("human_review", END)
 
     return graph.compile()
 
@@ -114,7 +187,8 @@ def run_case(case: dict, retriever: PolicyRetriever, app=None) -> GraphState:
         app = build_graph(retriever)
     initial_state: GraphState = {
         "case": case, "evidence": None, "policy_match": None, "draft": None,
-        "early_check_failures": [], "error": None,
+        "evaluation": None, "retry_count": 0, "early_check_failures": [],
+        "error": None, "final_status": None,
     }
     return app.invoke(initial_state)
 
@@ -137,14 +211,16 @@ if __name__ == "__main__":
         print(f"\nLLM_PROVIDER={provider}, but {key_env} not set — graph structure verified above,")
         print("but running it end-to-end needs a real key (every node calls an LLM).")
         print(f"Set {key_env} and rerun this file for the real end-to-end graph run.")
+        print("\nThe retry loop's termination guarantee is proven WITHOUT a live key in")
+        print("tests/test_graph_retry_loop.py, using a mocked always-failing evaluator.")
     else:
         result = run_case(test_case, retriever, app)
         if result.get("error"):
             print(f"\n✗ Graph run failed: {result['error']}")
         else:
-            print("\n✓ Graph ran end-to-end. Final appeal letter:\n")
+            print(f"\n✓ Graph ran end-to-end. final_status={result['final_status']}, "
+                  f"retries used={result['retry_count']}")
+            print("\nFinal appeal letter:\n")
             print(result["draft"]["full_letter_text"])
             if result["early_check_failures"]:
                 print(f"\n⚠ Deterministic check notes accumulated along the way: {result['early_check_failures']}")
-            else:
-                print("\n✓ No deterministic check failures at any node.")

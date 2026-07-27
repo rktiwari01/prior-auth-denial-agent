@@ -44,6 +44,34 @@ def test_repairs_trailing_comma_in_array():
     assert result == {"items": [1, 2, 3]}
 
 
+def test_strips_chatty_preamble_before_json():
+    # Observed from a real Day 6 batch run against gemini-3.5-flash: the
+    # model reasoned out loud before emitting the actual JSON object.
+    broken = (
+        '" -- wait, let\'s keep it strictly in line.\n'
+        '    Let me draft the text precisely.\n\n'
+        '    Text Draft:\n'
+        '    {"ok": true, "note": "the real content"}'
+    )
+    result = _parse_json_with_repair(broken)
+    assert result == {"ok": True, "note": "the real content"}
+
+
+def test_strips_preamble_and_postamble_around_json():
+    broken = 'Sure, here is the JSON: {"a": 1, "b": 2} Hope that helps!'
+    result = _parse_json_with_repair(broken)
+    assert result == {"a": 1, "b": 2}
+
+
+def test_preamble_stripping_respects_nested_braces():
+    # Confirms the brace-depth counting finds the TRUE outermost closing
+    # brace, not just the first '}' encountered (which would truncate a
+    # nested object).
+    broken = 'noise before {"outer": {"inner": 1}, "other": 2} noise after'
+    result = _parse_json_with_repair(broken)
+    assert result == {"outer": {"inner": 1}, "other": 2}
+
+
 def test_raises_clear_error_on_truly_unrecoverable_input():
     # Deliberately not JSON at all, no amount of repair should save this —
     # confirms the function fails loudly rather than returning garbage.
