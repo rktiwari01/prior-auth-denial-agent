@@ -139,6 +139,104 @@ places — every agent reads it fresh at call time via `llm_provider.py`,
 so the graph in `graph.py` and every batch runner automatically follow
 whatever's in `.env`, with nothing else to configure.
 
+### Model tiering
+
+Not every agent call gets the same model. Each call specifies a `tier`:
+
+| Tier | Used by | Why |
+|---|---|---|
+| `light` | extraction, policy matching | Mechanical, structured tasks — pull a fact, classify a criterion. A smaller/cheaper model handles these well. |
+| `strong` | drafting, evaluator Layer-2 judgment | Argument quality and judgment reliability actually matter here — the evaluator specifically gets the best available model, since its correctness is what the whole pipeline's trustworthiness rests on. |
+
+This mirrors the project's own thesis directly: not every step deserves
+the same scrutiny or the same resources. Configured per-provider in
+`PROVIDER_CONFIG` inside `llm_provider.py` — e.g. Gemini's `light` tier
+uses `gemini-3.1-flash-lite`, `strong` uses `gemini-3.5-flash`.
+
+One practical bonus, not just a cost/quality tradeoff: Gemini's free-tier
+rate limits are confirmed **per-model**, not per-project (verified from a
+real 429 error's own message: `limit: 5, model: gemini-3.5-flash`) — so
+routing extraction/matching to the lighter model gives them a genuinely
+separate request budget, not just a cheaper one. `llm_provider.py`'s
+rate limiter tracks usage per `(provider, model)` pair for exactly this
+reason.
+
+### Observability — LangSmith tracing (optional)
+
+Every call in `complete_json` is wrapped in `@traceable`. With
+`LANGSMITH_TRACING=true` and `LANGSMITH_API_KEY` set in `.env` (free
+account at smith.langchain.com), every call — system prompt, user
+prompt, tier, model, output, latency — is logged and viewable per-run.
+With those unset (the default), `@traceable` is a no-op — zero behavior
+change, nothing extra happens, this is safe to leave in place whether or
+not you use LangSmith.
+
+Worth knowing why this needed to be added explicitly rather than "just
+working" from LangGraph alone: LangSmith's automatic zero-code tracing
+instruments LangChain's own wrapped client classes (`ChatAnthropic`,
+`ChatOpenAI`, etc.) — this project calls the raw `anthropic` and `openai`
+SDKs directly instead (a deliberate earlier choice, to keep the provider
+abstraction thin), so those calls need the explicit `@traceable` wrapper
+to show up in LangSmith at all.
+
+## Scaling considerations (documented, not built — see reasoning below)
+
+This project is intentionally sized for what it's actually for: a
+portfolio/evaluation-focused build, not a production deployment. Hitting
+Gemini's free-tier 5 requests/minute limit during Day 5 batch testing
+surfaced a real, useful question — what would actually need to change to
+run this at real volume? Answering that clearly is worth more here than
+half-building infrastructure the project doesn't need. Four separate
+constraints, each with a different fix:
+
+**1. Provider tier.** 5 RPM is a free-tier ceiling, not a technical one —
+paid tiers on every provider go from single digits to hundreds/thousands
+of RPM. The provider abstraction already built (`LLM_PROVIDER=anthropic`
++ billing) makes this a one-line change, not a rewrite — that was the
+point of building it as an abstraction in the first place.
+
+**2. Concurrency.** The pipeline is currently fully sequential — one
+case's 3-4 calls happen one after another, then the next case starts. At
+real volume you'd process multiple *cases* concurrently (asyncio or a
+worker pool) while still respecting a *shared* rate-limit budget across
+all workers — the `_throttle()` function would need to become
+async-aware and shared, not per-process. Important nuance: concurrency
+alone doesn't help while still rate-limited on a free tier — it would
+just hit the 429 wall faster. Constraint 1 has to be solved first.
+
+**3. Cost / model tiering.** Partially addressed already (see above) —
+extraction/matching use a lighter model than drafting/judgment. At
+larger scale this same principle extends further: caching repeated
+retrieval results, batching non-urgent evaluation calls, and potentially
+routing the *most* routine cases through an even cheaper/faster path
+while reserving full evaluation depth for borderline or high-stakes ones.
+
+**4. Observability.** Partially addressed already (LangSmith tracing
+above). At real volume, per-call tracing becomes essential rather than
+optional — `print()` statements and one JSON file per batch run (the
+current approach) doesn't hold up past a few dozen cases, let alone
+thousands.
+
+**Not addressed, and deliberately left as documented next steps rather
+than built:**
+- **Retrieval infra** — TF-IDF over 3 small policy files works fine now;
+  real scale (hundreds of payer policies) would want a proper vector
+  index, not an in-memory scikit-learn fit on every startup.
+- **Data storage** — the ~24 cases living in a JSON file loaded fully
+  into memory won't hold up past a few hundred/thousand; that becomes a
+  real database question.
+- **Deployment shape** — this is a batch script today. A real service
+  would be request/response (e.g. FastAPI) backed by an async queue,
+  since a single case can take 10-30+ seconds through 4 sequential
+  calls — not something you want blocking a synchronous HTTP request.
+
+Building all of this out would be scope creep away from what this
+project is actually trying to demonstrate. Model tiering and tracing
+were worth building now because they have real payoff *today*, not just
+at hypothetical future scale — cheaper/faster batch runs, and actual
+debuggability when something goes wrong. The rest is real, and worth
+being able to speak to clearly, without being built prematurely.
+
 ## Next steps (Day 2+)
 
 See the 10-day build plan shared separately. Day 2 starts the RAG layer

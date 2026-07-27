@@ -69,8 +69,7 @@ def match_policy(evidence: ExtractedEvidence) -> PolicyMatchResult:
     """Run Agent 2 on Agent 1's output for a single case. Provider is
     selected via the LLM_PROVIDER env var (see llm_provider.py)."""
     prompt = build_matching_prompt(evidence)
-    raw_text = complete_json(MATCHING_SYSTEM_PROMPT, prompt)
-    parsed = json.loads(raw_text)
+    parsed = complete_json(MATCHING_SYSTEM_PROMPT, prompt, tier="light")  # structured classification — light tier is enough
 
     return PolicyMatchResult(
         case_id=evidence.case_id,

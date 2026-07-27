@@ -63,8 +63,7 @@ def extract_evidence(case: dict, retriever: PolicyRetriever) -> ExtractedEvidenc
     )
     prompt = build_extraction_prompt(case["clinical_note"], policy_clauses)
 
-    raw_text = complete_json(EXTRACTION_SYSTEM_PROMPT, prompt)
-    parsed = json.loads(raw_text)  # will raise clearly if the model didn't return valid JSON
+    parsed = complete_json(EXTRACTION_SYSTEM_PROMPT, prompt, tier="light")  # mechanical extraction — light tier is enough
 
     return ExtractedEvidence(
         case_id=case["case_id"],

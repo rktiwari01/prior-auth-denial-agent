@@ -1,66 +1,119 @@
 """
 LLM provider abstraction — lets every agent call one function,
-`complete_json(system, user)`, regardless of which provider is actually
-answering. This exists specifically so you can develop and batch-test
-on a free tier (Gemini, by default) and only spend real money on Claude
-once you're confident the prompts are solid, without touching agent code
-at all when you switch.
+`complete_json(system, user, tier)`, regardless of which provider is
+actually answering. This exists specifically so you can develop and
+batch-test on a free tier (Gemini, by default) and only spend real money
+on Claude once you're confident the prompts are solid, without touching
+agent code at all when you switch.
 
-Why Gemini as the free default (checked current as of this build, provider
-free tiers change often — re-verify before relying on this long-term):
-  - ~1,500 requests/day, ~1M tokens/minute on Gemini 2.5 Flash, no credit
-    card required. That's enough to batch-test all ~24 cases many times
-    over in a day, which Groq's tighter ~1,000 req/day / 6,000 TPM cap
-    would make more annoying for iterative prompt development.
-  - Gemini exposes an OpenAI-compatible endpoint, so this file can use
-    the same `openai` SDK call shape for Gemini, Groq, and OpenRouter —
-    one code path, three interchangeable free/cheap providers, just by
-    changing an env var. Only Anthropic uses its own native SDK below,
-    since that's what the agents were originally built against.
+MODEL TIERING (added when scaling this beyond free-tier prototyping):
+  Every agent call now specifies a `tier`: "light" or "strong". Not every
+  step needs the same model:
+    - "light": extraction and policy matching — mechanical, structured
+      tasks (pull a fact, classify a criterion) that a smaller/cheaper
+      model handles well.
+    - "strong": drafting and the evaluator's Layer-2 judgment — where
+      argument quality and judgment reliability actually matter, so the
+      best available model is worth the extra cost specifically there.
+  This mirrors the project's own thesis: not every step deserves the same
+  scrutiny or the same resources — the evaluator gets the most capable
+  model precisely because its correctness is what the whole pipeline's
+  trustworthiness rests on.
 
-Caveat worth knowing, not hiding: Google's free-tier terms allow using
-your prompts to improve their models (paid tier and Vertex AI opt out of
-this). For this project that's low-stakes since all data here is
-synthetic/public policy text — but don't reach for the free tier this
-way if you're ever testing with anything sensitive.
+RATE LIMITING: tracked per (provider, model) pair, not just per provider
+  — confirmed from a real 429 error that Gemini's limits are per-model
+  ("limit: 5, model: gemini-3.5-flash"), so a lighter model may carry a
+  genuinely separate (often higher) free-tier budget, not just a
+  cost/quality tradeoff.
+
+LANGSMITH TRACING: every call is wrapped in @traceable. This is a no-op
+  with zero behavior change unless LANGSMITH_TRACING=true and
+  LANGSMITH_API_KEY are set (see .env.example) — safe to leave in place
+  whether or not you're using LangSmith. Raw provider SDK calls (not
+  LangChain-wrapped clients) don't get automatic tracing from LangGraph
+  alone, which is why this is explicit here rather than assumed free.
 
 Setup:
-    export LLM_PROVIDER=gemini        # or: groq | openrouter | anthropic
-    export GEMINI_API_KEY=...         # console.cloud.google.com/apis or aistudio.google.com/apikey — no card needed
+    export LLM_PROVIDER=gemini        # or: groq | openrouter | ollama | anthropic
+    export GEMINI_API_KEY=...         # aistudio.google.com/apikey — no card needed
     # or GROQ_API_KEY / OPENROUTER_API_KEY / ANTHROPIC_API_KEY, matching LLM_PROVIDER
 """
 import os
+import re
+import json
+import time
+import collections
 
 from dotenv import load_dotenv
 load_dotenv()  # loads a local .env file if present, so keys survive across terminal sessions
               # instead of needing $env:... re-set every time you open a new shell
 
+from langsmith import traceable
+
 PROVIDER_CONFIG = {
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
         "api_key_env": "GEMINI_API_KEY",
-        "model": "gemini-3.5-flash",  # updated 2026-07-24 after gemini-2.5-flash was
-                                       # deprecated for new API keys — Gemini model names
-                                       # churn fast, if this 404s again check
-                                       # ai.google.dev/gemini-api/docs/models for the
-                                       # current free-tier model ID and update this line
+        "models": {
+            # rpm_limit=5 is CONFIRMED from a real 429 error's own message for
+            # gemini-3.5-flash on this project. Flash-Lite's free-tier RPM is
+            # NOT independently confirmed the same way — treat 10 as an
+            # estimate based on Flash-Lite historically having a higher free
+            # allotment than Flash, and correct it if a real error says otherwise.
+            "light": {"name": "gemini-3.1-flash-lite", "rpm_limit": 10},
+            "strong": {"name": "gemini-3.5-flash", "rpm_limit": 5},
+        },
     },
     "groq": {
         "base_url": "https://api.groq.com/openai/v1",
         "api_key_env": "GROQ_API_KEY",
-        "model": "llama-3.3-70b-versatile",
+        "models": {
+            # Neither number below is confirmed from a real error the way
+            # Gemini's is — Groq's free tier is generally more generous
+            # per-minute (tighter on daily total instead). Reasonable
+            # starting estimates; tighten if you see a real 429.
+            "light": {"name": "llama-3.1-8b-instant", "rpm_limit": 30},
+            "strong": {"name": "llama-3.3-70b-versatile", "rpm_limit": 25},
+        },
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
         "api_key_env": "OPENROUTER_API_KEY",
-        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "models": {
+            # Same caveat — estimates, not confirmed. OpenRouter's specific
+            # free-model roster also changes over time; verify these model
+            # IDs are still listed as ":free" at openrouter.ai/models if
+            # this 404s.
+            "light": {"name": "meta-llama/llama-3.2-3b-instruct:free", "rpm_limit": 20},
+            "strong": {"name": "meta-llama/llama-3.3-70b-instruct:free", "rpm_limit": 15},
+        },
     },
     "ollama": {
         "base_url": "http://localhost:11434/v1",
         "api_key_env": None,  # Ollama doesn't require a real key
-        "model": "llama3.1:8b",
+        "models": {
+            # Requires having pulled these locally (`ollama pull <name>`) —
+            # swap for whatever you actually have if these aren't pulled.
+            "light": {"name": "llama3.2:3b", "rpm_limit": None},  # local, no provider-side limit
+            "strong": {"name": "llama3.1:8b", "rpm_limit": None},
+        },
     },
 }
+
+ANTHROPIC_MODELS = {
+    # Anthropic isn't in PROVIDER_CONFIG since it uses its own native SDK,
+    # not the OpenAI-compatible path — kept as a separate small mapping.
+    "light": "claude-haiku-4-5-20251001",
+    "strong": "claude-sonnet-4-5",
+}
+
+JSON_FORMAT_INSTRUCTION = (
+    "\n\nRespond ONLY with valid JSON, no markdown fences, no commentary. "
+    "This is critical: any line breaks WITHIN a string value must be escaped as \\n "
+    "(the two characters backslash-n), never a literal newline — a raw line break "
+    "inside a JSON string makes the whole response unparseable. Double-check every "
+    "string value is on a single logical line before responding."
+)
 
 
 def provider_status() -> tuple[str, str | None, bool]:
@@ -81,67 +134,191 @@ def provider_status() -> tuple[str, str | None, bool]:
     return provider, key_env, ready
 
 
-def complete_json(system: str, user: str, max_tokens: int = 1024) -> str:
-    """Send one system+user turn to whichever provider LLM_PROVIDER selects,
-    with a JSON-only instruction reinforced, and return the raw text response.
-    Every agent's *_agent.py calls this instead of talking to a provider SDK
-    directly — that's the whole point of the abstraction."""
-    provider = os.environ.get("LLM_PROVIDER", "gemini").lower()
+def _parse_json_with_repair(text: str) -> dict:
+    """Parse a JSON response with fallback repairs for common LLM JSON
+    formatting quirks, instead of failing hard on the first hiccup.
 
+    The single most common failure observed in practice: a model asked to
+    return a multi-paragraph letter as one JSON string field (e.g.
+    full_letter_text) responds with a literal line break inside that
+    string instead of an escaped \\n. Strict json.loads calls this
+    'Unterminated string' or 'Invalid control character' and gives up —
+    but the content is almost always still recoverable.
+    """
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("```")[1]
+        text = text.removeprefix("json").strip()
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    try:
+        return json.loads(text, strict=False)
+    except json.JSONDecodeError:
+        pass
+
+    repaired = re.sub(r",(\s*[}\]])", r"\1", text)
+    try:
+        return json.loads(repaired, strict=False)
+    except json.JSONDecodeError as e:
+        raise ValueError(
+            f"Could not parse JSON response even after repair attempts. "
+            f"Original error: {e}. Raw response (first 500 chars): {text[:500]!r}"
+        )
+
+
+def _extract_retry_delay_seconds(error_text: str, default: float = 15.0) -> float:
+    """Pull a suggested retry delay out of a 429 error message if the
+    provider gave one (Gemini's does, as 'retryDelay': '11s'), else fall
+    back to a reasonable default wait."""
+    match = re.search(r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)", error_text)
+    if match:
+        return float(match.group(1)) + 1.0
+    return default
+
+
+# Call history keyed by (provider, model) — NOT just provider. Confirmed
+# from a real 429 that Gemini's limit is per-model, so light/strong tiers
+# genuinely have independent budgets, not just independent cost.
+_call_history: dict[tuple[str, str], collections.deque] = collections.defaultdict(collections.deque)
+
+
+def _throttle(provider: str, model: str) -> None:
+    """Blocks (sleeps) just long enough to keep this (provider, model)
+    pair's calls within its configured requests-per-minute limit, using a
+    real sliding 60-second window — not a guessed fixed delay between
+    batch-script iterations.
+
+    Lives here rather than in each batch script so it applies
+    automatically and correctly everywhere, including mid-case bursts
+    (extract->match->draft->evaluate) that a delay-between-cases approach
+    never reaches at all.
+    """
+    rpm_limit = None
     if provider == "anthropic":
-        import anthropic
-        client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
-        response = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": user}],
-        )
-        return response.content[0].text
+        rpm_limit = None  # paid tier, no free-tier-style ceiling assumed here
+    elif provider in PROVIDER_CONFIG:
+        for tier_cfg in PROVIDER_CONFIG[provider]["models"].values():
+            if tier_cfg["name"] == model:
+                rpm_limit = tier_cfg["rpm_limit"]
+                break
 
+    if not rpm_limit:
+        return
+
+    key = (provider, model)
+    history = _call_history[key]
+    now = time.time()
+    while history and now - history[0] > 60:
+        history.popleft()
+
+    if len(history) >= rpm_limit:
+        wait = 60 - (now - history[0]) + 0.5
+        if wait > 0:
+            time.sleep(wait)
+        now = time.time()
+        while history and now - history[0] > 60:
+            history.popleft()
+
+    history.append(time.time())
+
+
+def _resolve_model(provider: str, tier: str) -> str:
+    if provider == "anthropic":
+        return ANTHROPIC_MODELS[tier]
     if provider in PROVIDER_CONFIG:
-        cfg = PROVIDER_CONFIG[provider]
-        api_key = "ollama-local" if cfg["api_key_env"] is None else os.environ.get(cfg["api_key_env"])
-        if not api_key:
-            raise RuntimeError(
-                f"LLM_PROVIDER={provider} but {cfg['api_key_env']} is not set. "
-                f"Export it, or switch LLM_PROVIDER to a provider you've configured."
-            )
-        from openai import OpenAI
-        client = OpenAI(base_url=cfg["base_url"], api_key=api_key)
-        response = client.chat.completions.create(
-            model=cfg["model"],
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": system + "\n\nRespond ONLY with valid JSON, no markdown fences, no commentary."},
-                {"role": "user", "content": user},
-            ],
-        )
-        content = response.choices[0].message.content
-        # Some open-weight models wrap JSON in ```json fences despite instructions; strip if present.
-        content = content.strip()
-        if content.startswith("```"):
-            content = content.split("```")[1]
-            content = content.removeprefix("json").strip()
-        return content
+        return PROVIDER_CONFIG[provider]["models"][tier]["name"]
+    raise ValueError(f"Unknown LLM_PROVIDER '{provider}'.")
 
-    raise ValueError(f"Unknown LLM_PROVIDER '{provider}'. Known: anthropic, {', '.join(PROVIDER_CONFIG)}")
+
+@traceable(name="complete_json")
+def complete_json(system: str, user: str, tier: str = "light", max_tokens: int = 1024) -> dict:
+    """Send one system+user turn to whichever provider LLM_PROVIDER selects,
+    using the model mapped to `tier` ("light" or "strong"), and return the
+    PARSED JSON response as a dict.
+
+    Wrapped in @traceable: if LANGSMITH_TRACING=true and LANGSMITH_API_KEY
+    are set (see .env.example), every call — system prompt, user prompt,
+    tier, model, output, latency — is logged to smith.langchain.com. If
+    those aren't set, @traceable is a no-op and this behaves exactly as
+    before; nothing about default behavior changes.
+
+    Retries exactly once on a 429/rate-limit error, waiting the provider's
+    suggested delay if one was given.
+    """
+    provider = os.environ.get("LLM_PROVIDER", "gemini").lower()
+    model = _resolve_model(provider, tier)
+
+    def _call() -> str:
+        _throttle(provider, model)
+        if provider == "anthropic":
+            import anthropic
+            client = anthropic.Anthropic()
+            response = client.messages.create(
+                model=model,
+                max_tokens=max_tokens,
+                system=system + JSON_FORMAT_INSTRUCTION,
+                messages=[{"role": "user", "content": user}],
+            )
+            return response.content[0].text
+
+        if provider in PROVIDER_CONFIG:
+            cfg = PROVIDER_CONFIG[provider]
+            api_key = "ollama-local" if cfg["api_key_env"] is None else os.environ.get(cfg["api_key_env"])
+            if not api_key:
+                raise RuntimeError(
+                    f"LLM_PROVIDER={provider} but {cfg['api_key_env']} is not set. "
+                    f"Export it, or switch LLM_PROVIDER to a provider you've configured."
+                )
+            from openai import OpenAI
+            client = OpenAI(base_url=cfg["base_url"], api_key=api_key)
+            response = client.chat.completions.create(
+                model=model,
+                max_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": system + JSON_FORMAT_INSTRUCTION},
+                    {"role": "user", "content": user},
+                ],
+            )
+            return response.choices[0].message.content
+
+        raise ValueError(f"Unknown LLM_PROVIDER '{provider}'. Known: anthropic, {', '.join(PROVIDER_CONFIG)}")
+
+    try:
+        raw_text = _call()
+    except Exception as e:
+        error_text = str(e)
+        if "429" in error_text or "RESOURCE_EXHAUSTED" in error_text or "rate_limit" in error_text.lower():
+            wait = _extract_retry_delay_seconds(error_text)
+            time.sleep(wait)
+            raw_text = _call()
+        else:
+            raise
+
+    return _parse_json_with_repair(raw_text)
 
 
 if __name__ == "__main__":
     provider = os.environ.get("LLM_PROVIDER", "gemini")
     print(f"LLM_PROVIDER={provider}")
-    cfg = PROVIDER_CONFIG.get(provider)
-    key_env = None if provider == "ollama" else ("ANTHROPIC_API_KEY" if provider == "anthropic" else (cfg["api_key_env"] if cfg else None))
-    ready = provider == "ollama" or (key_env and os.environ.get(key_env))
+    _, key_env, ready = provider_status()
+    tracing_on = os.environ.get("LANGSMITH_TRACING", "").lower() == "true"
+    print(f"LangSmith tracing: {'ON' if tracing_on else 'off (set LANGSMITH_TRACING=true to enable)'}")
     if not ready:
         print(f"No {key_env} set — this is a structure-only check.")
         print(f"Set {key_env} and rerun to test a real completion.")
     else:
         if provider == "ollama":
             print("Ollama selected — assuming a local server is running (`ollama serve`).")
-        result = complete_json(
-            "Respond with JSON like {\"ok\": true} and nothing else.",
-            "Confirm you're working.",
-        )
-        print("Response:", result)
+        for tier in ("light", "strong"):
+            model = _resolve_model(provider, tier)
+            print(f"\nTesting tier='{tier}' (model={model})...")
+            result = complete_json(
+                "Respond with JSON like {\"ok\": true} and nothing else.",
+                "Confirm you're working.",
+                tier=tier,
+            )
+            print("Response (already parsed):", result)

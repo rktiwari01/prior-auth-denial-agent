@@ -56,7 +56,7 @@ sure."
 | 2 | Retrieval layer + evidence extraction agent | ✅ |
 | 3 | Policy matching agent, second data source (Synthea), free-tier LLM provider layer | ✅ |
 | 4 | Appeal drafting agent + first LangGraph state machine | ✅ |
-| 5 | Evaluator agent (the core differentiator) | ⬜ |
+| 5 | Evaluator agent (the core differentiator) | ✅ |
 | 6 | Conditional routing + retry loop | ⬜ |
 | 7 | Batch testing across all cases | ⬜ |
 | 8 | Streamlit demo UI | ⬜ |

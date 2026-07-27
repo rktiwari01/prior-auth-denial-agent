@@ -71,8 +71,7 @@ Draft the appeal letter per your instructions, case reference: {evidence.case_id
 def draft_appeal(evidence: ExtractedEvidence, match: PolicyMatchResult) -> AppealDraft:
     """Run Agent 3 given Agent 1 and Agent 2's outputs for a single case."""
     prompt = build_drafting_prompt(evidence, match)
-    raw_text = complete_json(DRAFTING_SYSTEM_PROMPT, prompt, max_tokens=1536)
-    parsed = json.loads(raw_text)
+    parsed = complete_json(DRAFTING_SYSTEM_PROMPT, prompt, tier="strong", max_tokens=1536)  # argument quality matters — strong tier
 
     return AppealDraft(
         case_id=evidence.case_id,

@@ -4,7 +4,7 @@ Built first, per the Day 1->Day 2 handoff plan, so every agent boundary
 is a typed schema rather than free text.
 """
 from pydantic import BaseModel, Field
-from typing import Literal
+from typing import Literal, Optional
 
 
 class PolicyClause(BaseModel):
@@ -79,3 +79,40 @@ class AppealDraft(BaseModel):
     )
     request_statement: str = Field(description="The explicit ask — what the appeal is requesting.")
     full_letter_text: str = Field(description="The complete appeal letter as it would actually be sent.")
+
+
+class DeterministicCheckResult(BaseModel):
+    """One Layer-1 rule-based check result — no LLM involved, pure code."""
+    check_id: str  # D1-D5, matches rubric/hard_fail_rubric_v0.md
+    check_name: str
+    passed: bool
+    detail: str
+
+
+class JudgeCheckResult(BaseModel):
+    """One Layer-2 LLM-as-judge check result."""
+    check_id: str  # J1-J3, matches rubric/hard_fail_rubric_v0.md
+    check_name: str
+    passed: bool
+    reasoning: str
+
+
+class EvaluationResult(BaseModel):
+    """Agent 4's full output — the evaluator's verdict on one draft.
+
+    Layer 1 (deterministic) always runs and is always cheap. Layer 2
+    (LLM-as-judge) only runs if every Layer-1 check passes — no point
+    spending a model call judging tone/coherence on a draft that already
+    has a hallucinated citation in it. This mirrors the rubric's own
+    stated short-circuit design (rubric/hard_fail_rubric_v0.md).
+    """
+    case_id: str
+    deterministic_checks: list[DeterministicCheckResult]
+    deterministic_passed: bool
+    judge_checks: list[JudgeCheckResult] = Field(default_factory=list)
+    judge_passed: Optional[bool] = None
+    overall_passed: bool
+    failure_summary: str = Field(
+        description="Human/agent-readable summary of what failed, if anything — "
+                    "this is what Day 6 will feed back to the drafting agent on retry."
+    )
