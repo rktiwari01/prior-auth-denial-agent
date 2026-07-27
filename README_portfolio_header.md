@@ -62,7 +62,7 @@ sure."
 | 4 | Appeal drafting agent + first LangGraph state machine | ✅ |
 | 5 | Evaluator agent (the core differentiator) | ✅ |
 | 6 | Conditional routing + retry loop | ✅ |
-| 7 | Batch testing across all cases | ⬜ |
+| 7 | Batch testing across all cases | 🟡 tooling built, awaiting a full run (blocked on free-tier daily quota reset) |
 | 8 | Streamlit demo UI | ⬜ |
 | 9 | Real MIMIC-IV data (pending PhysioNet credentialing) | ⬜ |
 | 10 | Documentation, results writeup, demo video | ⬜ |

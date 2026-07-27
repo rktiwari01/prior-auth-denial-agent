@@ -45,17 +45,16 @@ def test_one(provider: str) -> tuple[str, str, float | None]:
     os.environ["LLM_PROVIDER"] = provider  # override for this test only
     start = time.time()
     try:
+        # complete_json already returns a parsed dict (with JSON-repair applied
+        # internally) — this used to return raw text, which is what the old
+        # json.loads() call below assumed. That mismatch is exactly the bug
+        # that produced "the JSON object must be str, bytes or bytearray, not
+        # dict": this file wasn't updated when complete_json's return type
+        # changed during the model-tiering work. Fixed by just using the dict
+        # directly instead of re-parsing something that's no longer text.
         response = llm_provider.complete_json(TEST_SYSTEM, TEST_USER)
         elapsed = time.time() - start
-        # don't require it to be perfectly parseable JSON to count as reachable —
-        # a provider that responds at all, even malformed, is a different problem
-        # than one that's unreachable/misconfigured. Report both cases clearly.
-        import json
-        try:
-            parsed = json.loads(response)
-            return "OK", f"response: {parsed}", elapsed
-        except json.JSONDecodeError:
-            return "OK (non-JSON)", f"raw response: {response[:100]}", elapsed
+        return "OK", f"response: {response}", elapsed
     except Exception as e:
         elapsed = time.time() - start
         return "FAILED", str(e)[:200], elapsed
